@@ -55,7 +55,17 @@ v remove_deprecated_dependencies
 # Issue #363
 case $SKIP_SYSUPDATE in
   true) true;;
-  *) v sudo pacman -Syu;;
+  *)
+    if [[ "${OS_DISTRO_ID:-}" == "omarchy" ]] && command -v omarchy-update >/dev/null 2>&1; then
+      if [[ "${ask:-true}" == "false" ]]; then
+        v omarchy-update -y
+      else
+        v omarchy-update
+      fi
+    else
+      v sudo pacman -Syu
+    fi
+    ;;
 esac
 
 # Use yay. Because paru does not support cleanbuild.
@@ -66,19 +76,72 @@ if ! command -v yay >/dev/null 2>&1;then
   v install-yay
 fi
 
-showfun implicitize_old_dependencies
-v implicitize_old_dependencies
+if [[ "${OS_DISTRO_ID:-}" == "omarchy" ]] && [[ ! -f "${FIRSTRUN_FILE}" ]] && ! pacman -Qq illogical-impulse-ags >/dev/null 2>&1; then
+  echo -e "${STY_CYAN}[$0]: Fresh Omarchy install detected; skipping implicitize_old_dependencies to keep pre-installed packages marked explicit.${STY_RST}"
+else
+  showfun implicitize_old_dependencies
+  v implicitize_old_dependencies
+fi
+
+# Filter out deps already satisfied by a different installed provider package
+# (e.g., ttf-jetbrains-mono-nerd-basic providing ttf-jetbrains-mono-nerd on Omarchy)
+# and deduplicate entries.
+filter_install_deps() {
+  local dep dep_name owner
+  local -A seen=()
+  for dep in "$@"; do
+    [[ -n "${seen[$dep]+x}" ]] && continue
+    seen[$dep]=1
+    dep_name="${dep%%[<>=]*}"
+    if pacman -T "$dep" >/dev/null 2>&1; then
+      owner="$(pacman -Q "$dep_name" 2>/dev/null | awk '{print $1}')"
+      if [[ -n "$owner" && "$owner" != "$dep_name" ]]; then
+        echo -e "${STY_YELLOW}[$0]: Skipping \"$dep\" (already provided by installed package \"$owner\").${STY_RST}" >&2
+        continue
+      fi
+    fi
+    printf '%s\n' "$dep"
+  done
+}
 
 # https://github.com/end-4/dots-hyprland/issues/581
 # yay -Bi is kinda hit or miss, instead cd into the relevant directory and manually source and install deps
 install-local-pkgbuild() {
   local location=$1
   local installflags=$2
+  local pkgname=""
+  local -a depends=()
+  local -a deps_to_install=()
 
   x pushd $location
 
   source ./PKGBUILD
-  x yay -S --sudoloop $installflags --asdeps "${depends[@]}"
+  readarray -t deps_to_install < <(filter_install_deps "${depends[@]}")
+
+  # Omarchy hard-depends on its own quickshell package, which conflicts with
+  # illogical-impulse-quickshell-git. Keep Omarchy's quickshell and install only
+  # the extra runtime dependencies listed in the PKGBUILD.
+  if [[ "$pkgname" == "illogical-impulse-quickshell-git" ]]; then
+    local qs_owner=""
+    local qs_required_by=""
+    qs_owner="$(pacman -Q quickshell 2>/dev/null | awk '{print $1}')"
+    if [[ -n "$qs_owner" && "$qs_owner" != "illogical-impulse-quickshell-git" ]]; then
+      qs_required_by="$(pacman -Qi "$qs_owner" 2>/dev/null | awk -F': ' '/^Required By/{print $2; exit}')"
+      if [[ "${OS_DISTRO_ID:-}" == "omarchy" || "$qs_required_by" == *omarchy* ]]; then
+        echo -e "${STY_YELLOW}[$0]: Keeping installed \"$qs_owner\" (required by Omarchy) instead of building conflicting \"illogical-impulse-quickshell-git\".${STY_RST}"
+        echo -e "${STY_YELLOW}[$0]: Installing only the extra runtime dependencies needed by illogical-impulse...${STY_RST}"
+        if (( ${#deps_to_install[@]} > 0 )); then
+          x yay -S --sudoloop $installflags --asdeps "${deps_to_install[@]}"
+        fi
+        x popd
+        return 0
+      fi
+    fi
+  fi
+
+  if (( ${#deps_to_install[@]} > 0 )); then
+    x yay -S --sudoloop $installflags --asdeps "${deps_to_install[@]}"
+  fi
   # man makepkg:
   # -A, --ignorearch: Ignore a missing or incomplete arch field in the build script.
   # -s, --syncdeps: Install missing dependencies using pacman. When build-time or run-time dependencies are not found, pacman will try to resolve them.
